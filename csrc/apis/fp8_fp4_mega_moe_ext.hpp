@@ -16,7 +16,10 @@ static SymmBufferLayoutInfo build_fp8_fp4_ext_layout(
     DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
     DG_HOST_ASSERT(mma_type == "fp8xfp8" or mma_type == "fp8xfp4");
     const bool gated = activation != "relu2";
-    DG_HOST_ASSERT(not gated or activation == "swiglu" or activation == "swiglustep" or activation == "situ");
+    DG_HOST_ASSERT(not gated or activation == "swiglu" or activation == "swiglustep" or
+                   activation == "situ" or activation == "powlu_3p5");
+    if (activation == "powlu_3p5")
+        DG_HOST_ASSERT(mma_type == "fp8xfp4" and num_shared_experts == 0);
     DG_HOST_ASSERT(not shared_bf16 or not gated);
     using Signals = layout::inference::MegaMoESignals;
     DG_HOST_ASSERT(num_ranks > 0 and num_ranks <= layout::kNumMaxRanks);
@@ -136,7 +139,8 @@ static void fp8_fp4_mega_moe_ext(
     DG_HOST_ASSERT(0 <= block_m_num_tokens and block_m_num_tokens <= num_max_tokens_per_rank);
     const auto [rm, rn, rk] = recipe;
     DG_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "situ" or activation == "relu2");
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "situ" or
+                   activation == "relu2" or activation == "powlu_3p5");
     DG_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == shared_l2_weights_tuple_opt.has_value());
     const bool is_gated = activation != "relu2";
     const int l1_n_factor = is_gated ? 2 : 1;
@@ -160,7 +164,7 @@ static void fp8_fp4_mega_moe_ext(
         // Zero represents FlashInfer's optional, unset situ_linear_beta.
         DG_HOST_ASSERT(activation_beta >= 0);
     }
-    if (not is_gated)
+    if (not is_gated or activation == "powlu_3p5")
         DG_HOST_ASSERT(not activation_clamp_opt.has_value() and activation_alpha == 1.0f and activation_beta == 0.0f);
 
     // Tensor checks

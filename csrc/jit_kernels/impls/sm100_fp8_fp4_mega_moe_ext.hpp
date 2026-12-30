@@ -55,10 +55,11 @@ static void sm100_fp8_fp4_mega_moe_ext(
     const bool shared_bf16 = num_shared_experts > 0 and shared_l1_weights.scalar_type() == torch::headeronly::ScalarType::BFloat16;
     DG_HOST_ASSERT(not shared_bf16 or (not gated_activation and shared_l2_weights.scalar_type() == torch::headeronly::ScalarType::BFloat16));
 
-    // Activation: SwiGLU, SwiGLU-step (the clamp after SiLU), SiTU (no clamp), or non-gated ReLU^2
+    // Activation: SwiGLU, SwiGLU-step (the clamp after SiLU), SiTU, PowLU (m=3.5), or non-gated ReLU^2
+    const bool use_powlu = activation == "powlu_3p5";
     const bool use_situ = activation == "situ";
     const bool clamp_after_silu = activation == "swiglustep";
-    DG_HOST_ASSERT(use_situ or clamp_after_silu or activation == "swiglu" or activation == "relu2");
+    DG_HOST_ASSERT(use_situ or use_powlu or clamp_after_silu or activation == "swiglu" or activation == "relu2");
     const auto kernel_activation_clamp = (use_situ or not gated_activation) ? std::numeric_limits<float>::infinity() : activation_clamp;
     DG_HOST_ASSERT(not use_situ or (activation_alpha > 0 and activation_beta >= 0));
 
@@ -272,7 +273,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {},
+        {}, {},
         {}, {},
         {}, {},
         {}, {}, {},
@@ -297,6 +298,7 @@ static void __instantiate_kernel() {{
         to_string(activation_alpha),
         to_string(activation_beta),
         use_situ ? "true" : "false",
+        use_powlu ? "true" : "false",
         fast_math ? "true" : "false",
         rms_weights.has_value() ? "true" : "false",
         gated_activation ? "true" : "false",

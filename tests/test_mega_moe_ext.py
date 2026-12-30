@@ -115,6 +115,10 @@ def _apply_activation(l1_y: torch.Tensor, weights: torch.Tensor, args: argparse.
     # SwiGLU clamps the gate before SiLU, SwiGLU-step the SiLU output (with alpha 1 and beta 0)
     # SiTU is `alpha * tanh(gate / alpha) * sigmoid(gate) * up`, with `up` as `beta * tanh(up / beta)` if beta > 0, no clamp
     gate, up = l1_y.chunk(2, dim=-1)
+    if args.activation == 'powlu_3p5':
+        positive = gate.clamp_min(0)
+        base = torch.where(gate > 0, positive.pow(3.5 / (1 + positive.sqrt())), gate)
+        return (base * gate.sigmoid() * up).bfloat16().float() * weights[:, None]
     if args.activation == 'situ':
         gated = torch.tanh(gate / args.activation_alpha) * args.activation_alpha * torch.sigmoid(gate)
         if args.activation_beta > 0:
@@ -205,7 +209,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     is_relu2 = args.activation == 'relu2'
     shared_bf16 = args.shared_dtype == 'bf16'
     with_per_expert_norm = not is_bf16xbf16 and bool(args.post_expert_norm)
-    is_fp8_ext = is_relu2 or with_per_expert_norm
+    is_fp8_ext = is_relu2 or args.activation == 'powlu_3p5' or with_per_expert_norm
     l1_factor = 1 if is_relu2 else 2
     num_experts, num_topk = args.num_experts, args.num_topk
     num_experts_per_rank = num_experts // num_ranks
@@ -222,6 +226,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     assert not (is_bf16xbf16 and (args.post_expert_norm or use_trtllm_weights)) or num_shared_experts == 0
     assert not is_fp8_ext or (not is_bf16xbf16 and (arch_major == 10 or (args.mma_type == 'fp8xfp4' and num_shared_experts == 0)))
     assert not shared_bf16 or (is_relu2 and num_shared_experts > 0)
+    if args.activation == 'powlu_3p5':
+        assert arch_major == 10 and args.mma_type == 'fp8xfp4' and num_shared_experts == 0, \
+            'PowLU requires SM100, --mma-type fp8xfp4 and --num-shared-experts 0'
     assert args.activation != 'situ' or not is_bf16xbf16, 'SiTU requires FP8/FP4 Mega MoE'
     assert arch_major != 9 or not (is_bf16xbf16 or args.activation == 'situ' or args.rms_norm or fp32_output), \
         'BF16, SiTU, RMSNorm and FP32 output are SM100-only'
@@ -579,7 +586,7 @@ if __name__ == '__main__':
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
     parser.add_argument('--num-shared-experts', type=int, default=1, help='Number of shared experts (use 0 to disable)')
-    parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep', 'situ', 'relu2'))
+    parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep', 'situ', 'relu2', 'powlu_3p5'))
     parser.add_argument('--activation-clamp', type=float, default=10, help='Clamp value for activation')
     parser.add_argument('--activation-alpha', type=float, default=1.0, help='SwiGLU: gate * sigmoid(alpha * gate); SiTU alpha')
     parser.add_argument('--activation-beta', type=float, default=0.0, help='SwiGLU: (up + beta); SiTU beta')
@@ -609,7 +616,7 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank')
     args = parser.parse_args()
-    if args.activation == 'relu2':
+    if args.activation in ('relu2', 'powlu_3p5'):
         args.activation_clamp = None
 
     if args.local_rank_idx is not None:

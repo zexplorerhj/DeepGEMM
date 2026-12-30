@@ -6,7 +6,7 @@ fp8_fp4_mega_moe, bf16_mega_moe, fp4_fp4_mega_moe}`` keep the signatures vLLM us
 - SM90: the SM90 kernel (``sm90_fp8_fp4_mega_moe``) on its own layout, also for ReLU² and per-expert output norm
 - ``mma_type='fp4xfp4'``: the NVFP4 kernel (``mega_moe.nvfp4``)
 - BF16: the fork BF16 kernel (``sm100_bf16_mega_moe_ext``), whose barrier-free dispatch upstream's lacks
-- SM100 FP8/FP4 with ReLU² or per-expert output norm: the fork FP8/FP4 kernel
+- SM100 FP8/FP4 with ReLU², PowLU or per-expert output norm: the fork FP8/FP4 kernel
 - otherwise: upstream's kernels, through the ``*_inference`` names
 
 Upstream's ``mega_moe.compat`` maps these names onto the ``*_inference`` names; the package exports these instead.
@@ -44,7 +44,7 @@ __all__ = [
     'fp8_fp4_mega_moe', 'bf16_mega_moe', 'fp4_fp4_mega_moe',
 ]
 
-FP8_FP4_MEGA_MOE_ACTIVATIONS = (*_SUPPORTED_ACTIVATIONS, 'relu2')
+FP8_FP4_MEGA_MOE_ACTIVATIONS = (*_SUPPORTED_ACTIVATIONS, 'relu2', 'powlu_3p5')
 
 
 def _is_sm90(device: Optional[torch.device] = None) -> bool:
@@ -107,11 +107,16 @@ class SymmBuffer(MegaMoEInferenceSymmetricBuffer):
         self.activation = activation
         # The SM90 kernel reads the SM90 layout, which `MegaMoEInferenceSymmetricBuffer` does not have
         self.is_sm90_layout = _is_sm90()
+        if activation == 'powlu_3p5':
+            if torch.cuda.get_device_capability()[0] != 10 or mma_type != 'fp8xfp4' or num_shared_experts:
+                raise ValueError('PowLU requires SM100 FP8 x FP4 routed experts without fused shared experts')
         self.shared_dtype = shared_dtype or torch.float8_e4m3fn
         self.with_post_expert_norm = with_post_expert_norm
         shared_bf16 = self.shared_dtype == torch.bfloat16
         assert not (self.is_sm90_layout and shared_bf16), 'BF16 shared experts require SM100'
-        self.is_fp8_fp4_ext = not self.is_sm90_layout and (activation == 'relu2' or shared_bf16 or with_post_expert_norm)
+        self.is_fp8_fp4_ext = not self.is_sm90_layout and (
+            activation in ('relu2', 'powlu_3p5') or shared_bf16 or with_post_expert_norm
+        )
 
         # Allocate or reuse a symmetric buffer
         layout_args = (group.size(), num_experts, num_max_tokens_per_rank, num_topk,
@@ -193,6 +198,16 @@ def transform_weights_for_mega_moe(
         assert arch_major == 10, 'SM90 ReLU² Mega MoE takes FP4 routed weights'
         assert isinstance(l2_weights, torch.Tensor)
         return l1_weights, l2_weights
+    if activation == 'powlu_3p5':
+        if not all(isinstance(w, tuple) and len(w) == 2 and w[0].dtype == torch.int8
+                   for w in (l1_weights, l2_weights)):
+            raise ValueError('PowLU requires packed MXFP4 weights')
+        if arch_major is None:
+            arch_major = _get_weights_arch_major(l1_weights[0])
+        if arch_major != 10:
+            raise ValueError('PowLU requires SM100')
+        # Gate and up use the same interleaving as SwiGLU.
+        return transform_weights_for_mega_moe_inference(l1_weights, l2_weights, 'swiglu')
     _validate_activation(activation)
     if isinstance(l1_weights, tuple) and arch_major is None:
         arch_major = _get_weights_arch_major(l1_weights[0])
@@ -230,13 +245,15 @@ def fp8_fp4_mega_moe(
     x_bf16: Optional[torch.Tensor] = None,
     weight_layout: str = "native"
 ) -> None:
-    """Launch the default kernel, or the SM100 extension for ReLU² and per-expert output RMSNorm.
+    """Launch the default kernel, or the SM100 extension for ReLU², PowLU and per-expert output RMSNorm.
 
     ``weight_layout="trtllm"`` (extension only) takes TRT-LLM's MXFP4 ReLU² MoE weights as is: packed E2M1
     ``[E, N, K / 2]`` and UE8M0 ``[E, N, K / 32]`` SFs, both 32-row shuffled, the SFs block-swizzled; shared
     experts keep the native layout.
 
-    ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
+    ``powlu_3p5`` applies PowLU with m=3.5 to SM100 FP8 x FP4 routed experts, without a clamp or fused shared experts.
+    Use ``fast_math=False`` for standard FP32 pow and sigmoid before BF16 rounding and routing.
+    Otherwise ``activation`` is ``swiglu`` (``gate * sigmoid(alpha * gate) * (up + beta)``), ``swiglustep``
     (SwiGLU with the clamp applied after SiLU, no shared experts), ``relu2`` (non-gated) or ``situ`` (SM100 only).
     The recipe defaults to ``(1, 1, 128)`` on SM90 and ``(1, 1, 32)`` elsewhere. Output RMSNorm (``rms_weights``) and
     FP32 ``y`` are SM100-only; per-expert ``post_expert_norm_scales`` is supported on SM100 and on SM90 (FP4 routed
@@ -245,6 +262,11 @@ def fp8_fp4_mega_moe(
     with uneven token counts pass one value on all ranks, e.g. the mean tokens per rank, and lay out the FP8 shared
     expert's input SF with ``get_block_m_for_mega_moe`` of that value.
     """
+    if activation == 'powlu_3p5':
+        if not getattr(sym_buffer, 'is_fp8_fp4_ext', False) or sym_buffer.activation != activation:
+            raise ValueError('PowLU requires a matching SM100 FP8/FP4 extension buffer')
+        if activation_clamp is not None or activation_alpha != 1.0 or activation_beta != 0.0:
+            raise ValueError('PowLU does not support a clamp or alpha/beta overrides')
     validate_weight_layout(weight_layout)
     if getattr(sym_buffer, 'is_fp8_fp4_ext', False):
         assert activation == sym_buffer.activation, 'The launch and buffer must use the same activation'

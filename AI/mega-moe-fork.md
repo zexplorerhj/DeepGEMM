@@ -48,7 +48,7 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
 | File | What it adds |
 | --- | --- |
 | `impls/sm100_bf16_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_bf16_mega_moe_ext.hpp`, `csrc/apis/bf16_mega_moe_ext.hpp` | `sm100_bf16_mega_moe_ext`: upstream's BF16 kernel plus barrier-free dispatch (the last SM to count an expert publishes its count), direct coalesced combine stores, the post-expert norm and TRT-LLM weights. Op `bf16_mega_moe_ext(..., weight_layout)`, behind every legacy `bf16_mega_moe` call |
-| `impls/sm100_fp8_fp4_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_ext.hpp`, `csrc/jit_kernels/heuristics/fp8_fp4_mega_moe_ext.hpp`, `csrc/apis/fp8_fp4_mega_moe_ext.hpp` | The SM100 FP8/FP4 extension for ReLU², per-expert output RMSNorm, BF16 shared experts and MXFP4 ReLU² TRT-LLM weights behind the legacy API |
+| `impls/sm100_fp8_fp4_mega_moe_ext.cuh`, `csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe_ext.hpp`, `csrc/jit_kernels/heuristics/fp8_fp4_mega_moe_ext.hpp`, `csrc/apis/fp8_fp4_mega_moe_ext.hpp` | The SM100 FP8/FP4 extension for ReLU², PowLU, per-expert output RMSNorm, BF16 shared experts and MXFP4 ReLU² TRT-LLM weights behind the legacy API |
 | `layout/mega_moe_ext.cuh` | `MegaMoEExtBuffer`: upstream's `MegaMoEBuffer` with optional post-expert norm partials and a BF16 shared L2 buffer on the FP8/FP4 extension |
 | `impls/sm100_nvfp4_mega_moe.cuh`, `layout/nvfp4_mega_moe.cuh`, `csrc/jit_kernels/{impls,heuristics}/*nvfp4_mega_moe.hpp`, `csrc/apis/nvfp4_mega_moe.hpp`, `deep_gemm/mega_moe/nvfp4.py` | The NVFP4 kernel behind both `nvfp4_mega_moe` (`NVFP4SymmBuffer`) and `fp4_fp4_mega_moe` (`FP4SymmBuffer`): packed E2M1 with per-16 E4M3 scales, MXFP8 or BF16 shared experts (from the buffer, or from the caller's `x_bf16`), per-expert gate/up L1 alphas, per-expert L2 input scales folded in by the kernel, per-token input scales, the post-expert norm, TRT-LLM weights; for the FP4 x FP4 API only, dev's B300 EP4 decode tile (`get_block_m_for_fp4_fp4_mega_moe`). See [NVFP4 MegaMoE](nvfp4-mega-moe.md) |
 | `deep_gemm/include/deep_gemm/ptx/nvfp4.cuh`, `deep_gemm/utils/nvfp4.py` | NVFP4 PTX helpers of the NVFP4 kernel, and NVFP4 quantization utilities for callers and tests |
@@ -75,7 +75,7 @@ Check: `git diff <upstream main> HEAD -- <files above>` shows only these hunks.
   - `bf16_mega_moe`: the fork BF16 kernel, with or without its features. Without the barrier-free dispatch, upstream's
     BF16 kernel is up to 1.1x slower at small batches on 32 ranks. The BF16 buffer of the legacy names has room for the
     norm partials;
-  - SM100 FP8/FP4 with `relu2` or per-expert output RMSNorm: the fork FP8/FP4 kernel;
+  - SM100 FP8/FP4 with `relu2`, `powlu_3p5` or per-expert output RMSNorm: the fork FP8/FP4 kernel;
   - otherwise (FP8 on SM100) upstream's kernels.
 - `nvfp4_mega_moe` / `NVFP4SymmBuffer` / `get_block_m_for_nvfp4_mega_moe` are fork-only names.
 - Every launch name (`fp8_fp4_mega_moe`, `bf16_mega_moe`, `fp4_fp4_mega_moe`, `nvfp4_mega_moe` and the `*_inference`
@@ -102,6 +102,10 @@ can use top-k 32, so it must compile without shifting a 32-bit mask by 32 bits.
 
 ## FP8/FP4 regression commands
 
+The SM100 extension also accepts `powlu_3p5` for FP8 × MXFP4 routed experts with no fused shared experts.
+It uses `gate ** (3.5 / (1 + sqrt(gate)))` for positive gates and the gate itself otherwise, then multiplies
+by sigmoid(gate) and up, rounding to BF16 before routing. Use `fast_math=False` for the standard math path.
+
 The default invocation covers the legacy SwiGLU path. On Blackwell, the following commands also exercise the fork
 kernel. Each extension case checks the PyTorch reference and CUDA graph replay with changing expert IDs.
 
@@ -110,6 +114,10 @@ run=(uv run --no-project .venv/bin/python tests/test_mega_moe_ext.py)
 small=(--num-processes 2 --num-experts 16 --num-topk 4 --hidden 512 \
        --intermediate-hidden 256 --num-max-tokens-per-rank 128 --num-tokens 37)
 "${run[@]}" "${small[@]}" --mma-type fp8xfp4
+for fast in 0 1; do
+    "${run[@]}" "${small[@]}" --mma-type fp8xfp4 --activation powlu_3p5 \
+        --num-shared-experts 0 --fast-math "$fast"
+done
 for mma in fp8xfp4 fp8xfp8; do
     for norm in 0 1; do
         for shared in fp8 bf16; do

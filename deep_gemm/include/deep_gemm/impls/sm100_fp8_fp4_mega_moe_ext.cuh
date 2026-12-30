@@ -24,7 +24,7 @@
 namespace deep_gemm::fp8_fp4_ext {
 
 template <bool kFastMath>
-CUTLASS_DEVICE float2 situ_sigmoid_f32x2(const float2& values) {
+CUTLASS_DEVICE float2 sigmoid_f32x2(const float2& values) {
     const auto exponentials = make_float2(
         kFastMath ? __expf(-values.x) : expf(-values.x),
         kFastMath ? __expf(-values.y) : expf(-values.y));
@@ -39,9 +39,27 @@ CUTLASS_DEVICE float2 situ_sigmoid_f32x2(const float2& values) {
 template <bool kFastMath>
 CUTLASS_DEVICE float2 situ_tanh_f32x2(const float2& values) {
     // Match FlashInfer: tanh(x) = 2 * sigmoid(2 * x) - 1.
-    const auto sigmoid = situ_sigmoid_f32x2<kFastMath>(
+    const auto sigmoid = sigmoid_f32x2<kFastMath>(
         __fmul2_rn(values, {2.0f, 2.0f}));
     return __fadd2_rn(__fmul2_rn(sigmoid, {2.0f, 2.0f}), {-1.0f, -1.0f});
+}
+
+template <bool kFastMath>
+CUTLASS_DEVICE float powlu_base_3p5(float gate) {
+    // Non-positive gates use SiLU. Avoid sqrt and fractional powers on that branch.
+    if (gate <= 0.f)
+        return gate;
+    const float denom = sqrtf(gate) + 1.f;
+    if constexpr (kFastMath)
+        return __powf(gate, 3.5f * math::fast_rcp(denom));
+    return powf(gate, 3.5f / denom);
+}
+
+template <bool kFastMath>
+CUTLASS_DEVICE float2 powlu_3p5_f32x2(const float2& gate) {
+    const auto sigmoid = sigmoid_f32x2<kFastMath>(gate);
+    const float2 base = {powlu_base_3p5<kFastMath>(gate.x), powlu_base_3p5<kFastMath>(gate.y)};
+    return __fmul2_rn(base, sigmoid);
 }
 
 // L1 activations, over the interleaved `gate` and `up` halves of the L1 output:
@@ -49,6 +67,7 @@ CUTLASS_DEVICE float2 situ_tanh_f32x2(const float2& values) {
 //  - SwiGLU-step (`kClampAfterSilu`): SwiGLU with the `gate` clamp moved after SiLU
 //  - SiTU (`kUseSiTU`): `alpha * tanh(gate / alpha) * sigmoid(gate) * up`, with `up` replaced by
 //    `beta * tanh(up / beta)` when beta is positive, and no clamp
+//  - PowLU: round `powlu_3p5(gate) * up` to BF16 before routing, without a clamp
 template <
     uint32_t kNumMaxTokensPerRank,
     uint32_t kHidden, uint32_t kIntermediateHidden,
@@ -68,7 +87,7 @@ template <
     bool kClampAfterSilu,
     float kActivationAlpha,
     float kActivationBeta,
-    bool kUseSiTU,
+    bool kUseSiTU, bool kUsePowLU,
     bool kFastMath, bool kWithRMSNorm,
     bool kGatedActivation,
     // Per-expert post-expert RMSNorm: `rms_norm(y) * scale[expert]` per routed slot (the routing weight moves to
@@ -156,6 +175,11 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     DG_STATIC_ASSERT(not kUseSiTU or kActivationAlpha > 0.0f, "SiTU activation alpha must be positive");
     DG_STATIC_ASSERT(not kUseSiTU or kActivationBeta >= 0.0f, "SiTU activation beta must be non-negative");
 
+    DG_STATIC_ASSERT(not kUsePowLU or (kGatedActivation and not kUseSiTU and not kHasShared and not kClampAfterSilu and
+                                     kActivationClamp == cute::numeric_limits<float>::infinity() and
+                                     kActivationAlpha == 1.f and kActivationBeta == 0.f),
+                     "PowLU requires routed-only gated experts without a clamp, alpha or beta override");
+
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
     const uint32_t sm_idx = blockIdx.x;
@@ -221,6 +245,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
     using a_dtype_t = cutlass::float_e4m3_t;
     using shared_b_dtype_t = cutlass::float_e4m3_t;
     constexpr bool kIsWeightFP8 = cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>;
+    DG_STATIC_ASSERT(not kUsePowLU or not kIsWeightFP8, "PowLU requires MXFP4 weights");
     DG_STATIC_ASSERT(kIsWeightFP8 or cute::is_same_v<weight_dtype_t, cutlass::detail::float_e2m1_unpacksmem_t>, "Invalid routed weight type");
 
     // MMA configs
@@ -1430,7 +1455,11 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                                 auto bf16_up =   __float22bfloat162_rn(fp32_values[k * 2 + 1]);
 
                                 float2 gated, up;
-                                if constexpr (kUseSiTU) {
+                                if constexpr (kUsePowLU) {
+                                    const auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
+                                    gated = powlu_3p5_f32x2<kFastMath>(gate);
+                                    up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
+                                } else if constexpr (kUseSiTU) {
                                     // SiTU (no clamp)
                                     constexpr float kInvActivationAlpha = 1.0f / kActivationAlpha;
                                     const auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
@@ -1439,7 +1468,7 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                                             situ_tanh_f32x2<kFastMath>(
                                                 __fmul2_rn(gate, {kInvActivationAlpha, kInvActivationAlpha})),
                                             {kActivationAlpha, kActivationAlpha}),
-                                        situ_sigmoid_f32x2<kFastMath>(gate));
+                                        sigmoid_f32x2<kFastMath>(gate));
 
                                     // A zero beta leaves FlashInfer's optional `situ_linear_beta` unset
                                     up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
@@ -1478,7 +1507,12 @@ sm100_fp8_fp4_mega_moe_ext_impl(
                                     if constexpr (kActivationBeta != 0.0f)
                                         up = __fadd2_rn(up, {kActivationBeta, kActivationBeta});
                                 }
-                                activation_values[i][k] = __fmul2_rn(__fmul2_rn(gated, up), weights);
+                                auto product = __fmul2_rn(gated, up);
+                                if constexpr (kUsePowLU) {
+                                    // Match the standalone BF16 activation before applying the routing weight.
+                                    product = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(product));
+                                }
+                                activation_values[i][k] = __fmul2_rn(product, weights);
                             }
                         }
 
